@@ -1,0 +1,196 @@
+---
+layout: layouts/base.njk
+title: graph
+eleventyNavigation:
+  key: graph
+  order: 1.5
+---
+{# Nodes: every project and every tag. Edges: project to each of its tags. #}
+
+<div class="graph-page">
+  <p class="font-comp font-bold text-4xl text-center">graph</p>
+  <p class="font-mono text-sm text-center px-4">
+    <span class="bg-rose-500">hover a point to see its name · drag to move · scroll to zoom · click a project to open it</span>
+  </p>
+  <div class="graph-wrap">
+    <canvas id="tag-graph" aria-label="Graph of projects and the tags that connect them"></canvas>
+    <div id="graph-tip" class="graph-tip" hidden></div>
+  </div>
+  <ul class="sr-only">
+    {%- for p in collections.projects %}
+    <li><a href="{{ p.url }}">{{ p.data.title }}</a>: {{ p.data.tags | filterTagList | join(", ") }}</li>
+    {%- endfor %}
+  </ul>
+</div>
+
+<script>
+(function () {
+  const projects = [
+    {%- for p in collections.projects %}
+    { title: {{ p.data.title | trim | dump | safe }}, url: {{ p.url | dump | safe }}, tags: {{ p.data.tags | filterTagList | dump | safe }} },
+    {%- endfor %}
+  ];
+
+  // Build nodes and links. Tags are merged case-insensitively ("AI" and "ai").
+  const nodes = [], links = [], tagIndex = new Map();
+  projects.forEach(p => {
+    const pi = nodes.push({ kind: "project", label: p.title, url: p.url, deg: 0 }) - 1;
+    (p.tags || []).forEach(t => {
+      const key = String(t).trim().toLowerCase();
+      if (!key) return;
+      if (!tagIndex.has(key)) tagIndex.set(key, nodes.push({ kind: "tag", label: "#" + key, deg: 0 }) - 1);
+      const ti = tagIndex.get(key);
+      links.push({ s: pi, t: ti });
+      nodes[pi].deg++; nodes[ti].deg++;
+    });
+  });
+  const neighbours = nodes.map(() => new Set());
+  links.forEach(l => { neighbours[l.s].add(l.t); neighbours[l.t].add(l.s); });
+
+  const canvas = document.getElementById("tag-graph");
+  const tip = document.getElementById("graph-tip");
+  const ctx = canvas.getContext("2d");
+  let W = 0, H = 0, dpr = 1;
+  const view = { x: 0, y: 0, k: 1 };
+
+  function resize() {
+    const r = canvas.getBoundingClientRect();
+    dpr = window.devicePixelRatio || 1;
+    W = r.width; H = r.height;
+    canvas.width = W * dpr; canvas.height = H * dpr;
+  }
+  resize();
+  window.addEventListener("resize", resize);
+
+  // Start nodes on a loose circle.
+  nodes.forEach((n, i) => {
+    const a = (i / nodes.length) * Math.PI * 2;
+    n.x = Math.cos(a) * 200 + (Math.random() - 0.5) * 40;
+    n.y = Math.sin(a) * 200 + (Math.random() - 0.5) * 40;
+    n.vx = 0; n.vy = 0;
+    n.r = n.kind === "tag" ? 3 + Math.sqrt(n.deg) * 2.2 : 5;
+  });
+
+  // Small force simulation: repulsion, springs, gentle pull to centre.
+  let alpha = 1;
+  function tick() {
+    for (let i = 0; i < nodes.length; i++) {
+      const a = nodes[i];
+      for (let j = i + 1; j < nodes.length; j++) {
+        const b = nodes[j];
+        let dx = b.x - a.x, dy = b.y - a.y, d2 = dx * dx + dy * dy || 0.01;
+        const f = (900 / d2) * alpha, d = Math.sqrt(d2);
+        dx /= d; dy /= d;
+        a.vx -= dx * f; a.vy -= dy * f; b.vx += dx * f; b.vy += dy * f;
+      }
+    }
+    links.forEach(l => {
+      const a = nodes[l.s], b = nodes[l.t];
+      const dx = b.x - a.x, dy = b.y - a.y, d = Math.sqrt(dx * dx + dy * dy) || 0.01;
+      const f = (d - 60) * 0.02 * alpha;
+      a.vx += dx / d * f; a.vy += dy / d * f; b.vx -= dx / d * f; b.vy -= dy / d * f;
+    });
+    nodes.forEach(n => {
+      n.vx -= n.x * 0.004 * alpha; n.vy -= n.y * 0.004 * alpha;
+      if (n === dragging) { n.vx = n.vy = 0; return; }
+      n.vx *= 0.6; n.vy *= 0.6;
+      n.x += n.vx; n.y += n.vy;
+    });
+    alpha = Math.max(alpha * 0.995, 0.02);
+  }
+
+  let hover = -1, dragging = null;
+  const ROSE = "#f43f5e", INK = "#1f2937", FADE = "rgba(31,41,55,0.12)";
+
+  function draw() {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    ctx.translate(W / 2 + view.x, H / 2 + view.y);
+    ctx.scale(view.k, view.k);
+    const hot = hover >= 0 ? neighbours[hover] : null;
+
+    links.forEach(l => {
+      const on = hot && (l.s === hover || l.t === hover);
+      ctx.strokeStyle = on ? ROSE : hot ? FADE : "rgba(31,41,55,0.3)";
+      ctx.lineWidth = (on ? 1.6 : 0.8) / view.k;
+      ctx.beginPath();
+      ctx.moveTo(nodes[l.s].x, nodes[l.s].y);
+      ctx.lineTo(nodes[l.t].x, nodes[l.t].y);
+      ctx.stroke();
+    });
+
+    nodes.forEach((n, i) => {
+      const on = i === hover || (hot && hot.has(i));
+      ctx.globalAlpha = hot && !on ? 0.25 : 1;
+      ctx.fillStyle = n.kind === "tag" ? ROSE : INK;
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
+      ctx.fill();
+      // Labels appear only on hover: the hovered point and its neighbours.
+      if (on && i !== hover) {
+        ctx.font = `${12 / view.k}px "JetBrains Mono", monospace`;
+        ctx.fillStyle = INK;
+        ctx.textAlign = "center";
+        ctx.fillText(n.label, n.x, n.y - n.r - 6 / view.k);
+      }
+    });
+    ctx.globalAlpha = 1;
+  }
+
+  function loop() { tick(); draw(); requestAnimationFrame(loop); }
+  loop();
+
+  // Pointer handling.
+  function toWorld(e) {
+    const r = canvas.getBoundingClientRect();
+    return {
+      x: (e.clientX - r.left - W / 2 - view.x) / view.k,
+      y: (e.clientY - r.top - H / 2 - view.y) / view.k,
+      sx: e.clientX - r.left, sy: e.clientY - r.top
+    };
+  }
+  function pick(p) {
+    let best = -1, bd = Infinity;
+    nodes.forEach((n, i) => {
+      const d = Math.hypot(n.x - p.x, n.y - p.y);
+      if (d < n.r + 6 / view.k && d < bd) { bd = d; best = i; }
+    });
+    return best;
+  }
+
+  let panning = null, moved = false;
+  canvas.addEventListener("pointerdown", e => {
+    const p = toWorld(e); const i = pick(p); moved = false;
+    canvas.setPointerCapture(e.pointerId);
+    if (i >= 0) { dragging = nodes[i]; alpha = Math.max(alpha, 0.3); }
+    else panning = { x: e.clientX - view.x, y: e.clientY - view.y };
+  });
+  canvas.addEventListener("pointermove", e => {
+    const p = toWorld(e);
+    if (dragging) { dragging.x = p.x; dragging.y = p.y; moved = true; alpha = Math.max(alpha, 0.3); return; }
+    if (panning) { view.x = e.clientX - panning.x; view.y = e.clientY - panning.y; moved = true; return; }
+    hover = pick(p);
+    canvas.style.cursor = hover >= 0 ? (nodes[hover].url ? "pointer" : "grab") : "default";
+    if (hover >= 0) {
+      const n = nodes[hover];
+      tip.hidden = false;
+      tip.textContent = n.kind === "tag" ? `${n.label} · ${n.deg} project${n.deg === 1 ? "" : "s"}` : n.label;
+      tip.style.left = p.sx + 14 + "px"; tip.style.top = p.sy + 14 + "px";
+    } else tip.hidden = true;
+  });
+  canvas.addEventListener("pointerup", () => {
+    if (dragging && !moved && dragging.url) window.location = dragging.url;
+    dragging = null; panning = null;
+  });
+  canvas.addEventListener("pointerleave", () => { hover = -1; tip.hidden = true; });
+  canvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    const r = canvas.getBoundingClientRect();
+    const mx = e.clientX - r.left - W / 2, my = e.clientY - r.top - H / 2;
+    const k = Math.min(4, Math.max(0.3, view.k * Math.exp(-e.deltaY * 0.001)));
+    view.x = mx - (mx - view.x) * (k / view.k);
+    view.y = my - (my - view.y) * (k / view.k);
+    view.k = k;
+  }, { passive: false });
+})();
+</script>
